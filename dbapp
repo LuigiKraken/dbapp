@@ -2,7 +2,7 @@
 """dbapp: the Logseq database's JS views in a window of their own, with buttons that run allowed actions.
 
     dbapp serve     run the server (dbapp.service does this)
-    dbapp open      open the app window, signing it in with the token (first use, or after new-token)
+    dbapp open      open the app window, signing it in with a one-time code (first use, or after new-token)
     dbapp new-token make a new token; every open window must sign in again (dbapp open)
 
 It listens on 127.0.0.1 only and answers only requests for its own host name (default db.localhost,

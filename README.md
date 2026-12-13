@@ -26,7 +26,7 @@ without a shell.
 With `<url>` this repository's URL:
 
 ```sh
-git clone --branch v0.1.0 <url> ~/.local/opt/dbapp
+git clone --branch v0.1.1 <url> ~/.local/opt/dbapp
 ln -s ~/.local/opt/dbapp/dbapp ~/.local/bin/dbapp
 mkdir -p ~/.config/dbapp ~/.config/systemd/user
 cp ~/.local/opt/dbapp/config.example.toml ~/.config/dbapp/config.toml     # then set graph and [files]
