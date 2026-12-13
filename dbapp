@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""dbapp: the Logseq database's JS views in a window of their own, with buttons that run allowed actions.
+
+    dbapp serve     run the server (dbapp.service does this)
+    dbapp open      open the app window, signing it in with the token (first use, or after new-token)
+    dbapp new-token make a new token; every open window must sign in again (dbapp open)
+
+It listens on 127.0.0.1 only and answers only requests for its own host name (default db.localhost,
+which the browser resolves to 127.0.0.1 by itself). Every request needs the token: given once to
+/login by `dbapp open`, then kept by the browser as a cookie. It serves:
+  /                 the app page (app.html, app.js, next to this script; links followed)
+  /files/<path>     files under [files] root, only the paths [files] allow (the views and what they load)
+  /api/config       graph, files root, home folder, which records are views, for the page
+  /api/q            POST {query, inputs}: a read-only Datalog query, sent straight to the
+                    graph server the logseq command runs (logseq server list), not through the command
+  /api/action       POST {name, args}: runs one action of actions.toml, without a shell
+Config: ~/.config/dbapp/config.toml and actions.toml (both read at start; examples in the repo).
+Token: ~/.local/state/dbapp/token (mode 600). Log: journalctl --user -u dbapp.
+"""
+import datetime, hmac, http.server, json, os, re, secrets, socketserver, subprocess, sys, tomllib, unicodedata, urllib.parse, urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "dbapp"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "dbapp"
+APP_DIR = Path(__file__).resolve().parent
+TOKEN_FILE = STATE_DIR / "token"
+IDENT = re.compile(r"[A-Za-z][\w.-]*/[\w.-]+")
+TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".txt": "text/plain",
+         ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png"}
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def load_config():
+    with open(CONF_DIR / "config.toml", "rb") as f:
+        c = tomllib.load(f)
+    if not isinstance(c.get("graph"), str) or not c["graph"]:
+        raise SystemExit(f"{CONF_DIR / 'config.toml'}: set graph = \"<your graph's name>\"")
+    c.setdefault("host", "db.localhost")
+    c.setdefault("port", 8791)
+    c.setdefault("title", "dbapp")
+    views = c.setdefault("views", {})
+    views.setdefault("tag", "user.class/JS-view")
+    views.setdefault("file", "user.property/setup-file")
+    views.setdefault("start", "Home screen")
+    for k in ("tag", "file"):
+        if not IDENT.fullmatch(views[k]):
+            raise SystemExit(f"config [views] {k}: an ident like user.class/JS-view, without the colon")
+    files = c.setdefault("files", {})
+    files["root"] = Path(os.path.expanduser(files.get("root", "~"))).resolve()
+    files["allow"] = [p.strip("/") for p in files.get("allow", [])]
+    try:
+        with open(CONF_DIR / "actions.toml", "rb") as f:
+            c["actions"] = tomllib.load(f)
+    except FileNotFoundError:
+        c["actions"] = {}
+    return c
+
+
+def token(new=False):
+    if TOKEN_FILE.exists() and not new:
+        return TOKEN_FILE.read_text().strip()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    t = secrets.token_urlsafe(32)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(t + "\n")
+    return t
+
+
+# ---------- EDN (a Datalog query as text) -> Python values ----------
+
+class Kw(str): pass        # :ns/name, held without the colon
+class Sym(str): pass       # ?e, _, ., ...
+class Lst(list): pass      # ( ... )
+
+EDN_TOKEN = re.compile(r'''\s+|,|;[^\n]*|(?P<str>"(?:[^"\\]|\\.)*")|(?P<open>\#\{|[\[({])|(?P<close>[\])}])|(?P<atom>[^\s,;"\[\](){}]+)''')
+
+
+def edn(text):
+    stack, top = [], []
+    for m in EDN_TOKEN.finditer(text):
+        if m.group("str"):
+            v = json.loads(m.group("str"))
+        elif m.group("open"):
+            stack.append((top, m.group("open"))); top = []; continue
+        elif m.group("close"):
+            if not stack:
+                raise ValueError("unbalanced brackets")
+            (outer, kind), items = stack.pop(), top
+            pairs = {"[": "]", "(": ")", "{": "}", "#{": "}"}
+            if pairs[kind] != m.group("close"):
+                raise ValueError("mismatched brackets")
+            v = (items if kind == "[" else Lst(items) if kind == "(" else set_of(items) if kind == "#{"
+                 else map_of(items))
+            top = outer
+        elif m.group("atom"):
+            v = atom(m.group("atom"))
+        else:
+            continue
+        top.append(v)
+    if stack or len(top) != 1:
+        raise ValueError("a query is one form")
+    return top[0]
+
+
+def set_of(items): return ("set", items)
+
+
+def map_of(items):
+    if len(items) % 2:
+        raise ValueError("map needs pairs")
+    return ("map", items)
+
+
+def atom(a):
+    if a == "nil": return None
+    if a == "true": return True
+    if a == "false": return False
+    if a.startswith(":"): return Kw(a[1:])
+    if re.fullmatch(r"[+-]?\d+", a): return int(a)
+    if re.fullmatch(r"[+-]?\d+\.\d*(e[+-]?\d+)?", a, re.I): return float(a)
+    if a.startswith("#") or a.startswith("\\"):
+        raise ValueError(f"not supported in a query here: {a}")
+    return Sym(a)
+
+
+# ---------- transit-json ----------
+
+def to_transit(v):
+    if isinstance(v, Kw): return "~:" + v
+    if isinstance(v, Sym): return "~$" + v
+    if isinstance(v, str): return "~" + v if v[:1] in ("~", "^", "`") else v
+    if isinstance(v, bool) or v is None or isinstance(v, float): return v
+    if isinstance(v, int): return v if abs(v) < 2**53 else f"~i{v}"
+    if isinstance(v, Lst): return ["~#list", [to_transit(x) for x in v]]
+    if isinstance(v, list): return [to_transit(x) for x in v]
+    if isinstance(v, tuple) and v[0] == "set": return ["~#set", [to_transit(x) for x in v[1]]]
+    if isinstance(v, tuple) and v[0] == "map": return ["^ "] + [to_transit(x) for x in v[1]]
+    if isinstance(v, dict):
+        out = ["^ "]
+        for k, x in v.items(): out += [to_transit(k), to_transit(x)]
+        return out
+    raise ValueError(f"cannot send {type(v).__name__}")
+
+
+def from_transit(v):
+    """transit-json -> JSON values, as Logseq gives them to a plugin: keywords lose their namespace."""
+    cache = []
+
+    def cacheable(s, key):
+        return len(s) > 3 and (key or s[:2] in ("~:", "~$", "~#"))
+
+    def string(s, key=False):
+        if s.startswith("^") and s != "^ ":
+            return cache[cache_index(s[1:])]
+        if cacheable(s, key):
+            cache.append(s)
+        return s
+
+    def scalar(s):
+        if s.startswith("~~") or s.startswith("~^") or s.startswith("~`"): return s[1:]
+        if s.startswith("~:"): return s[2:].split("/")[-1]
+        if s.startswith("~$"): return s[2:]
+        if s.startswith("~i") or s.startswith("~n"): return int(s[2:])
+        if s.startswith("~m"): return int(s[2:])
+        if s.startswith("~d"): return float(s[2:])
+        if s.startswith("~u"): return s[2:]
+        if s.startswith("~?"): return s[2:] == "t"
+        if s.startswith("~_"): return None
+        return s
+
+    def walk(x, key=False):
+        if isinstance(x, str):
+            return scalar(string(x, key))
+        if isinstance(x, list):
+            if x and x[0] == "^ ":
+                out = {}
+                rest = x[1:]
+                for i in range(0, len(rest), 2):
+                    k = walk(rest[i], key=True)
+                    out[str(k)] = walk(rest[i + 1])
+                return out
+            if len(x) == 2 and isinstance(x[0], str):
+                head = x[0]
+                tag = cache[cache_index(head[1:])] if head.startswith("^") and head != "^ " else head
+                if tag.startswith("~#"):
+                    if head is tag:
+                        string(head)  # first sight: cache it
+                    body = walk(x[1])
+                    if tag == "~#cmap":
+                        return {str(body[i]): body[i + 1] for i in range(0, len(body), 2)}
+                    return body  # set, list, uuid and other tags: their value
+            return [walk(y) for y in x]
+        if isinstance(x, dict):
+            return {str(walk(k, True)): walk(y) for k, y in x.items()}
+        return x
+
+    return walk(v)
+
+
+def cache_index(code):
+    if len(code) == 1:
+        return ord(code) - 48
+    return (ord(code[0]) - 48) * 44 + (ord(code[1]) - 48)
+
+
+# ---------- the graph server ----------
+
+class Graph:
+    def __init__(self, name):
+        self.name, self.base, self.repo = name, None, None
+
+    def find(self):
+        out = subprocess.run(["logseq", "server", "list", "-o", "json"], capture_output=True, text=True, timeout=30)
+        for s in json.loads(out.stdout)["data"]["servers"]:
+            if s["graph"] == self.name and s["status"] == "ready":
+                self.base, self.repo = s["base-url"], s["repo"]
+                return
+        subprocess.run(["logseq", "server", "start", "--graph", self.name], capture_output=True, timeout=60)
+        out = subprocess.run(["logseq", "server", "list", "-o", "json"], capture_output=True, text=True, timeout=30)
+        for s in json.loads(out.stdout)["data"]["servers"]:
+            if s["graph"] == self.name and s["status"] == "ready":
+                self.base, self.repo = s["base-url"], s["repo"]
+                return
+        raise RuntimeError(f"no graph server for {self.name}")
+
+    def invoke(self, method, args, retry=True):
+        if not self.base:
+            self.find()
+        body = json.dumps({"method": method, "argsTransit": json.dumps(to_transit([self.repo, *args]))}).encode()
+        req = urllib.request.Request(self.base + "/v1/invoke", body, {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                res = json.load(r)
+        except OSError:
+            if not retry:
+                raise
+            self.base = None
+            return self.invoke(method, args, retry=False)
+        if not res.get("ok"):
+            raise ValueError(res.get("error", {}).get("message", "query failed"))
+        return from_transit(json.loads(res["resultTransit"]))
+
+    def q(self, query, inputs=()):
+        return self.invoke("thread-api/q", [[edn(query), *inputs]])
+
+
+# ---------- actions ----------
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def real_day(value):
+    try:
+        datetime.date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def one_line(value):
+    """Plain text for one argument: 1-500 characters, not blank, no control characters (no newline),
+    no [[ or ]] (the logseq command would make a page of the name)."""
+    return (0 < len(value) <= 500 and value.strip() and "[[" not in value and "]]" not in value
+            and not any(unicodedata.category(c) == "Cc" for c in value))
+
+
+# Files a click could run, by their ending: never handed to xdg-open.
+LAUNCH = {".desktop", ".sh", ".bash", ".zsh", ".fish", ".csh", ".ksh", ".command", ".appimage",
+          ".run", ".bin", ".exe", ".msi", ".bat", ".cmd", ".com", ".jar", ".flatpakref", ".kwinscript"}
+
+
+def home_path(value):
+    """A file or folder under home, as "~/..." or absolute: resolved (links followed) and returned
+    only if it exists, lies under home, is a plain file or folder, and nothing about it runs: no
+    execute bit on a file, no launch ending. The given string may hold no ".." and no control
+    characters, and at most 1000 characters. Returns the resolved path, or None."""
+    if not (0 < len(value) <= 1000) or any(unicodedata.category(c) == "Cc" for c in value):
+        return None
+    if not (value == "~" or value.startswith(("~/", "/"))) or ".." in Path(value).parts:
+        return None
+    try:
+        path = Path(os.path.expanduser(value)).resolve(strict=True)
+        home = HOME.resolve(strict=True)
+        st = path.stat()
+    except (OSError, RuntimeError):
+        return None
+    if not path.is_relative_to(home):
+        return None
+    if path.is_dir():
+        return str(path)
+    if not path.is_file() or st.st_mode & 0o111 or path.suffix.lower() in LAUNCH:
+        return None
+    return str(path)
+
+
+def check_arg(name, kind, value):
+    if kind == "int" and isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return str(value)
+    if kind == "uuid" and isinstance(value, str) and UUID.fullmatch(value):
+        return value
+    if kind == "urltext" and isinstance(value, str) and 0 < len(value) <= 500:
+        return urllib.parse.quote(value, safe="")
+    if kind == "day" and isinstance(value, str) and DAY.fullmatch(value) and real_day(value):
+        return value
+    if kind == "text" and isinstance(value, str) and one_line(value):
+        return value
+    if kind == "homepath" and isinstance(value, str) and (path := home_path(value)):
+        return path
+    if isinstance(kind, list) and value in kind:
+        return value
+    raise ValueError(f"argument {name}: not allowed")
+
+
+def run_action(cfg, name, args):
+    spec = cfg["actions"].get(name)
+    if not isinstance(spec, dict) or not isinstance(args, dict):
+        raise ValueError(f"no action {name}")
+    kinds = spec.get("args", {})
+    if set(args) != set(kinds):
+        raise ValueError(f"action {name} takes {sorted(kinds)}")
+    values = {k: check_arg(k, kinds[k], args[k]) for k in kinds}
+    values["graph"] = cfg["graph"]
+    argv = [re.sub(r"\{(\w+)\}", lambda m: values[m.group(1)], a) for a in spec["argv"]]
+    argv[0] = os.path.expanduser(argv[0])
+    log("action", name, json.dumps(args))
+    if spec.get("detach"):
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return {"ok": True}
+    r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=spec.get("timeout", 30))
+    out = {"ok": r.returncode == 0, "out": r.stdout[-2000:], "err": r.stderr[-2000:]}
+    if r.returncode:
+        # logseq -o json writes its errors to stdout
+        out["error"] = (r.stderr.strip() or r.stdout.strip())[-500:] or f"exit {r.returncode}"
+        log("action failed", name, r.returncode, out["error"])
+    return out
+
+
+# ---------- HTTP ----------
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "dbapp"
+    sys_version = ""
+
+    def log_message(self, fmt, *a):
+        pass
+
+    def send(self, code, body=b"", ctype="text/plain; charset=utf-8", headers=()):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+                         "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+                         "base-uri 'none'; form-action 'none'")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, obj, code=200):
+        self.send(code, json.dumps(obj, ensure_ascii=False), "application/json")
+
+    def allowed(self):
+        cfg = self.server.cfg
+        if self.headers.get("Host") != f"{cfg['host']}:{cfg['port']}":
+            self.send(421, "wrong host")
+            return False
+        return True
+
+    def signed_in(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "dbapp" and hmac.compare_digest(v.encode(), self.server.token.encode()):
+                return True
+        return False
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        url = urllib.parse.urlsplit(self.path)
+        if url.path == "/login":
+            given = urllib.parse.parse_qs(url.query).get("token", [""])[0]
+            if not hmac.compare_digest(given.encode(), self.server.token.encode()):
+                return self.send(403, "wrong token: run dbapp open")
+            cookie = f"dbapp={self.server.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+            return self.send(303, "", headers=[("Set-Cookie", cookie), ("Location", "/")])
+        if not self.signed_in():
+            return self.send(403, "Not signed in. Run: dbapp open")
+        if url.path in ("/", "/app.html"):
+            return self.file(APP_DIR / "app.html")
+        if url.path == "/app.js":
+            return self.file(APP_DIR / "app.js")
+        if url.path == "/api/config":
+            cfg = self.server.cfg
+            return self.json({"graph": cfg["graph"], "root": str(cfg["files"]["root"]), "home": str(HOME),
+                              "title": cfg["title"], "views": cfg["views"], "actions": sorted(cfg["actions"])})
+        if url.path.startswith("/files/"):
+            rel = urllib.parse.unquote(url.path[len("/files/"):])
+            f = self.server.cfg["files"]
+            target = (f["root"] / rel).resolve()
+            inside = target.is_relative_to(f["root"])
+            ok = inside and any(target == f["root"] / a or target.is_relative_to(f["root"] / a) for a in f["allow"])
+            if not ok or target.suffix not in TYPES:
+                return self.send(404, "not found")
+            return self.file(target)
+        self.send(404, "not found")
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        cfg = self.server.cfg
+        origin = self.headers.get("Origin")
+        if not self.signed_in() or self.headers.get("X-Dbapp") != "1" or \
+                (origin and origin != f"http://{cfg['host']}:{cfg['port']}"):
+            return self.send(403, "forbidden")
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if n > 100_000:
+                return self.send(413, "too large")
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/api/q":
+                inputs = body.get("inputs", [])
+                if not all(isinstance(i, (int, str)) and not isinstance(i, bool) for i in inputs):
+                    raise ValueError("inputs: numbers and strings only")
+                return self.json({"ok": True, "result": self.server.graph.q(str(body["query"]), inputs)})
+            if self.path == "/api/action":
+                return self.json(run_action(cfg, str(body.get("name")), body.get("args", {})))
+            self.send(404, "not found")
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            log("error", self.path, e)
+            self.json({"ok": False, "error": str(e)}, 400)
+
+    def file(self, path):
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return self.send(404, "not found")
+        self.send(200, data, TYPES.get(Path(path).suffix, "application/octet-stream") + "; charset=utf-8")
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+def serve():
+    cfg = load_config()
+    srv = Server(("127.0.0.1", cfg["port"]), Handler)
+    srv.cfg, srv.token, srv.graph = cfg, token(), Graph(cfg["graph"])
+    log(f"dbapp on http://{cfg['host']}:{cfg['port']}/ (127.0.0.1 only), graph {cfg['graph']}, "
+        f"{len(cfg['actions'])} actions")
+    srv.serve_forever()
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "serve"
+    if cmd == "serve":
+        return serve()
+    if cmd in ("open", "new-token"):
+        t = token(new=cmd == "new-token")
+        if cmd == "new-token":
+            subprocess.run(["systemctl", "--user", "try-restart", "dbapp.service"])
+            print("New token; open the app again with: dbapp open")
+            return
+        cfg = load_config()
+        subprocess.Popen(["xdg-open", f"http://{cfg['host']}:{cfg['port']}/login?token={t}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    print(__doc__)
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

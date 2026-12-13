@@ -1,0 +1,29 @@
+# dbapp: copy to ~/.config/dbapp/actions.toml. What a button may run: one table per action,
+# called from a view as dbapp.action("<name>", { <args> }). Each runs its argv as is, without a
+# shell, after checking every argument against its kind:
+#   "int"      a whole number above 0 (a record's id)
+#   "uuid"     a record's uuid
+#   "urltext"  any text up to 500 characters, put in URL-encoded
+#   "day"      a real date, YYYY-MM-DD
+#   "text"     one line of plain text, 1 to 500 characters, not blank; no control characters,
+#              no [[ or ]]. Put it in as one argument, "--content={text}", so text starting
+#              with - is not read as an option.
+#   "homepath" a file or folder under home that exists and cannot run (no execute bit, no
+#              .desktop, .sh, .AppImage or other launch file); links followed
+#   [ ... ]    one of these words
+# {graph} is the graph of config.toml. detach = true: started and left to run (opens a window).
+# timeout = <seconds>: for an action that is not detached (default 30). Read at start.
+
+[open-page]   # a page by its title, in Logseq's window; also what logseq.App.pushState uses for a page that is no view
+argv = ["xdg-open", "logseq://graph/{graph}?page={page}"]
+args = { page = "urltext" }
+detach = true
+
+[open-block]   # a block by its uuid, in Logseq's window
+argv = ["xdg-open", "logseq://graph/{graph}?block-id={uuid}"]
+args = { uuid = "uuid" }
+detach = true
+
+[task-status]   # a task's status, the task by its uuid
+argv = ["logseq", "upsert", "task", "--graph", "{graph}", "--uuid", "{uuid}", "--status", "{status}", "-o", "json"]
+args = { uuid = "uuid", status = ["backlog", "todo", "doing", "in-review", "done", "canceled"] }

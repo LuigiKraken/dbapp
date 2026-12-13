@@ -1,0 +1,17 @@
+# dbapp: copy to ~/.config/dbapp/config.toml. Read at start: systemctl --user restart dbapp
+graph = "my-graph"       # required: the Logseq DB graph, as `logseq graph list` names it
+host = "db.localhost"    # the browser resolves *.localhost to 127.0.0.1 by itself
+port = 8791
+title = "dbapp"          # after the view's title in the window title
+
+[views]
+# Which records are views: those with this tag, and the property naming each one's file
+# (absolute, or relative to the home folder). Idents without the colon.
+tag = "user.class/JS-view"
+file = "user.property/setup-file"
+start = "Home screen"    # shown when the address names no view
+
+[files]
+# The page may load these, and nothing else: each view's file and what it imports.
+root = "~/notes"
+allow = ["views"]

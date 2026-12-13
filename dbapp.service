@@ -1,0 +1,20 @@
+# dbapp: a Logseq graph's JS views in their own window, at http://db.localhost:8791/ by default
+# (127.0.0.1 only, token required). Config ~/.config/dbapp/; log: journalctl --user -u dbapp.
+# Stop it and the app window shows nothing; Logseq itself is not touched: systemctl --user stop dbapp
+[Unit]
+Description=dbapp: database views in their own window
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/dbapp serve
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=full
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=graphical-session.target
