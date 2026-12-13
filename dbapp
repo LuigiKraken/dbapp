@@ -6,8 +6,9 @@
     dbapp new-token make a new token; every open window must sign in again (dbapp open)
 
 It listens on 127.0.0.1 only and answers only requests for its own host name (default db.localhost,
-which the browser resolves to 127.0.0.1 by itself). Every request needs the token: given once to
-/login by `dbapp open`, then kept by the browser as a cookie. It serves:
+which the browser resolves to 127.0.0.1 by itself). Every request needs the token, kept by the
+browser as a cookie. `dbapp open` hands it over through /login?code=, a one-time code that lapses
+after 60 s, so the token itself never appears on a command line. It serves:
   /                 the app page (app.html, app.js, next to this script; links followed)
   /files/<path>     files under [files] root, only the paths [files] allow (the views and what they load)
   /api/config       graph, files root, home folder, which records are views, for the page
@@ -25,6 +26,7 @@ CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "dbapp"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "dbapp"
 APP_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = STATE_DIR / "token"
+LOGIN_FILE = STATE_DIR / "login-code"
 IDENT = re.compile(r"[A-Za-z][\w.-]*/[\w.-]+")
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".txt": "text/plain",
          ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png"}
@@ -63,12 +65,30 @@ def load_config():
 def token(new=False):
     if TOKEN_FILE.exists() and not new:
         return TOKEN_FILE.read_text().strip()
+    return write_secret(TOKEN_FILE)
+
+
+def write_secret(path):
+    """A new random value in path, mode 600 even if the file was there with other rights."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     t = secrets.token_urlsafe(32)
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(t + "\n")
     return t
+
+
+def use_login_code(given):
+    """True if given is the one-time code `dbapp open` wrote, at most 60 s ago. Used up either way:
+    the code is on a command line, where other local users can read it, but only for a moment."""
+    try:
+        code = LOGIN_FILE.read_text().strip()
+        age = datetime.datetime.now().timestamp() - LOGIN_FILE.stat().st_mtime
+        LOGIN_FILE.unlink()
+    except OSError:
+        return False
+    return age <= 60 and bool(code) and hmac.compare_digest(given.encode(), code.encode())
 
 
 # ---------- EDN (a Datalog query as text) -> Python values ----------
@@ -390,9 +410,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/login":
-            given = urllib.parse.parse_qs(url.query).get("token", [""])[0]
-            if not hmac.compare_digest(given.encode(), self.server.token.encode()):
-                return self.send(403, "wrong token: run dbapp open")
+            given = urllib.parse.parse_qs(url.query).get("code", [""])[0]
+            if not use_login_code(given):
+                return self.send(403, "wrong or used code: run dbapp open")
             cookie = f"dbapp={self.server.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
             return self.send(303, "", headers=[("Set-Cookie", cookie), ("Location", "/")])
         if not self.signed_in():
@@ -407,6 +427,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                               "title": cfg["title"], "views": cfg["views"], "actions": sorted(cfg["actions"])})
         if url.path.startswith("/files/"):
             rel = urllib.parse.unquote(url.path[len("/files/"):])
+            if "\0" in rel:
+                return self.send(404, "not found")
             f = self.server.cfg["files"]
             target = (f["root"] / rel).resolve()
             inside = target.is_relative_to(f["root"])
@@ -473,7 +495,8 @@ def main(argv):
             print("New token; open the app again with: dbapp open")
             return
         cfg = load_config()
-        subprocess.Popen(["xdg-open", f"http://{cfg['host']}:{cfg['port']}/login?token={t}"],
+        code = write_secret(LOGIN_FILE)
+        subprocess.Popen(["xdg-open", f"http://{cfg['host']}:{cfg['port']}/login?code={code}"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return
     print(__doc__)

@@ -36,8 +36,9 @@ systemctl --user daemon-reload && systemctl --user enable --now dbapp
 dbapp open
 ```
 
-`dbapp open` opens the window and signs it in with a token (kept by the browser as a cookie).
-`dbapp new-token` makes a new one; every window must then sign in again.
+`dbapp open` opens the window and signs it in: it passes a one-time code (used up at once, lapses
+after 60 s), and the server answers with the token as a cookie. `dbapp new-token` makes a new
+token; every window must then sign in again.
 
 Update: `git -C ~/.local/opt/dbapp fetch --tags && git -C ~/.local/opt/dbapp checkout <tag>`, then
 `systemctl --user restart dbapp`. Remove: `systemctl --user disable --now dbapp`, delete the two
@@ -73,6 +74,14 @@ under `[files] root` and in a folder of `allow`.
 - A strict Content-Security-Policy: the page loads nothing from outside.
 - Queries go to the graph server as Datalog; nothing is written through them.
 - Actions are fixed command lines; only the checked arguments are filled in.
+
+Limits of the argument checks, to keep in mind when you write an action:
+
+- `text` and `urltext` may start with `-`. Put them inside one argument (`--content={text}`,
+  `logseq://...?page={page}`), never as an argument of their own, or a value becomes an option.
+- `homepath` refuses only files with an execute bit and a list of launch endings (`LAUNCH` in
+  `dbapp`). Handing one to `xdg-open` opens it in whatever program your desktop chooses, and
+  that may run a script (a `.py`, for one). Allow `open-file` only if that is acceptable.
 
 Not checked: the views themselves. They run with the page's rights and can call every action you
 allow, so keep `actions.toml` to what you would click yourself.
